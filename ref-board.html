@@ -80,6 +80,9 @@ header .grow{flex:1}
 #start .btns{display:flex;flex-direction:column;gap:8px;margin-top:16px}
 #start .btns button{padding:10px}
 #scanMsg{margin-top:12px;color:var(--sub);min-height:1.5em}
+#keepInfo{margin-top:14px;padding-top:12px;border-top:1px solid var(--line);color:var(--sub);font-size:12px;line-height:1.6}
+#keepInfo b{color:var(--fg)}
+#keepInfo:empty{display:none}
 
 #lb{position:fixed;inset:0;z-index:40;background:rgba(10,10,10,.96);display:grid;grid-template-columns:1fr 320px}
 :root[data-theme=light] #lb{background:rgba(225,225,225,.98)}
@@ -151,13 +154,14 @@ header .grow{flex:1}
   <div class="box">
     <h1>参考資料ボード</h1>
     <p>PC内の画像フォルダを読み込んで、タグで絞り込んで表示します。</p>
-    <p>元の画像は読むだけで、移動・変更・削除はしません。タグなどの情報はこのブラウザの中に保存されます。</p>
+    <p>元の画像は読むだけで、移動・変更・削除はしません。タグなどの情報はこのブラウザの中と、画像フォルダの控えファイル（_refboard-tags.json）に保存されます。</p>
     <div class="btns">
       <button id="btnReopen" class="primary hidden"></button>
       <button id="btnOpen">画像フォルダを選ぶ</button>
       <input id="dirInput" type="file" webkitdirectory multiple class="hidden">
     </div>
     <div id="scanMsg"></div>
+    <div id="keepInfo" class="keep"></div>
   </div>
 </div>
 
@@ -446,7 +450,7 @@ const DB = {
 
 /* ============ 状態 ============ */
 const S = {
-  root: '', dirHandle: null,
+  root: '', dirHandle: null, canWrite: false, backupAt: '',
   items: [], byId: new Map(),
   view: [], pos: [],
   settings: { tile: 220, theme: 'dark', sort: 'new', sens: 50, aiAuto: false, collapsed: {}, sidebar: true },
@@ -583,16 +587,23 @@ async function loadFromHandle(handle) {
   };
   let next = 0;
   await Promise.all(Array.from({ length: 16 }, async () => { while (next < found.length) { const i = next++; try { await work(i); } catch (e) { console.warn(e); } } }));
-  await finishLoad(items.filter(Boolean));
+  const backup = await readFolderBackup(handle);
+  // 控えが壊れていて読めないときは、上書きして失わないよう書き込みを止める
+  if (backup?.broken) S.canWrite = false;
+  await finishLoad(items.filter(Boolean), backup?.broken ? null : backup);
   try { await DB.put('kv', 'lastDir', handle); } catch (e) {}
+  if (S.canWrite) await writeBackup();
+  else toast(backup?.broken ? `フォルダの「${BACKUP_NAME}」が読めなかったため、上書きしないよう控えの自動保存を止めています` : 'フォルダへの書き込みが許可されていないため、タグの控えはフォルダに保存されません', 7000);
 }
 async function loadFromFiles(files) {
   const list = [...files].filter(f => IMG_RE.test(f.name));
   if (!list.length) { $('#scanMsg').textContent = '画像が見つかりませんでした。'; return; }
-  S.dirHandle = null; S.root = list[0].webkitRelativePath.split('/')[0];
-  await finishLoad(list.map(f => newItem(f.webkitRelativePath, f.size, f.lastModified, { file: f })));
+  S.dirHandle = null; S.canWrite = false; S.root = list[0].webkitRelativePath.split('/')[0];
+  const bk = [...files].find(f => f.name === BACKUP_NAME && f.webkitRelativePath.split('/').length === 2);
+  let backup = null; if (bk) try { backup = JSON.parse(await bk.text()); } catch (e) { console.warn(e); }
+  await finishLoad(list.map(f => newItem(f.webkitRelativePath, f.size, f.lastModified, { file: f })), backup);
 }
-async function finishLoad(items) {
+async function finishLoad(items, backup) {
   $('#scanMsg').textContent = '保存済みのタグを読み込み中…';
   const saved = await DB.loadPrefix('items', S.root + '/');
   for (const it of items) {
@@ -602,6 +613,19 @@ async function finishLoad(items) {
     if (r.size === it.size && r.mtime === it.mtime) { it.w = r.w || 0; it.h = r.h || 0; it.emb = r.emb || null; }
   }
   S.items = items; S.byId = new Map(items.map(it => [it.id, it]));
+  S.backupAt = (await DB.get('kv', 'backupAt:' + S.root).catch(() => '')) || '';
+  // フォルダの控えのほうが新しい（＝ブラウザのデータが消えた、または別のブラウザで編集した）ときは控えから戻す
+  let restored = 0;
+  if (backup && backup.app === 'refboard' && (backup.exported || '') > S.backupAt) {
+    for (const c of backup.custom || []) if (!S.custom.some(x => x.label === c.label)) S.custom.push(c);
+    await saveKV('custom', S.custom);
+    for (const [rel, r] of Object.entries(backup.items || {})) {
+      const it = S.byId.get(S.root + '/' + rel); if (!it) continue;
+      it.manual = new Set(r.manual || []); it.rejected = new Set(r.rejected || []); it.fav = !!r.fav; it.uses = r.uses || 0;
+      markDirty(it); restored++;
+    }
+    S.backupAt = backup.exported; await saveKV('backupAt:' + S.root, S.backupAt);
+  }
   for (const t of pool.values()) t.remove(); pool.clear(); S.sel.clear(); S.mode = null; Thumbs.bgIdx = 0;
   buildTags();
   if (TEXT) for (const it of items) computeSims(it);
@@ -609,7 +633,7 @@ async function finishLoad(items) {
   $('#start').classList.add('hidden'); $('#app').classList.remove('hidden');
   document.title = `参考資料ボード - ${S.root}`;
   refresh();
-  toast(`${items.length}枚を読み込みました`);
+  toast(restored ? `${items.length}枚を読み込み、フォルダの控えから${restored}枚分のタグを戻しました` : `${items.length}枚を読み込みました`, restored ? 5000 : 2600);
   if (S.settings.aiAuto) AI.start();
   updateAIStatus();
   Thumbs.background();
@@ -626,9 +650,41 @@ async function flush() {
     size: it.size, mtime: it.mtime, w: it.w, h: it.h, manual: [...it.manual], rejected: [...it.rejected], fav: it.fav, uses: it.uses, emb: it.emb,
   }]);
   try { await DB.putMany('items', entries); } catch (e) { console.error(e); toast('保存に失敗しました: ' + e.message, 5000); }
+  backupSoon();
 }
 addEventListener('beforeunload', () => { flush(); });
-async function saveKV(k, v) { try { await DB.put('kv', k, v); } catch (e) { console.error(e); } }
+async function saveKV(k, v) { try { await DB.put('kv', k, v); } catch (e) { console.error(e); } if (k === 'custom') backupSoon(); }
+
+/* ============ フォルダへの控え（ブラウザのデータが消えても戻せるように） ============ */
+// 画像フォルダの一番上に1ファイルだけ書く。画像には触らない。
+const BACKUP_NAME = '_refboard-tags.json';
+function buildBackup() {
+  const items = {};
+  for (const it of S.items) if (it.manual.size || it.rejected.size || it.fav || it.uses)
+    items[it.id.slice(S.root.length + 1)] = { manual: [...it.manual], rejected: [...it.rejected], fav: it.fav, uses: it.uses };
+  return { app: 'refboard', version: 1, root: S.root, exported: new Date().toISOString(), custom: S.custom, items };
+}
+async function readFolderBackup(handle) {
+  try { const fh = await handle.getFileHandle(BACKUP_NAME); return JSON.parse(await (await fh.getFile()).text()); }
+  catch (e) { if (e.name === 'NotFoundError') return null; console.warn('控えを読めませんでした', e); return { broken: true }; }
+}
+let backupBusy = false, backupAgain = false;
+async function writeBackup() {
+  if (!S.dirHandle || !S.canWrite || !S.items.length) return;
+  if (backupBusy) { backupAgain = true; return; }
+  backupBusy = true;
+  try {
+    const d = buildBackup();
+    const fh = await S.dirHandle.getFileHandle(BACKUP_NAME, { create: true });
+    const w = await fh.createWritable();
+    await w.write(JSON.stringify(d, null, 1)); await w.close();
+    S.backupAt = d.exported; await DB.put('kv', 'backupAt:' + S.root, S.backupAt);
+  } catch (e) { console.error(e); toast('フォルダへの控えの保存に失敗しました: ' + e.message, 5000); }
+  backupBusy = false;
+  if (backupAgain) { backupAgain = false; writeBackup(); }
+}
+const backupSoon = debounce(writeBackup, 3000);
+addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') { flush(); writeBackup(); } });
 const saveSettings = debounce(() => saveKV('settings', S.settings), 300);
 
 /* ============ 絞り込みと並び替え ============ */
@@ -1227,6 +1283,9 @@ $('#btnMenu').onclick = () => {
       el('button', { onclick: () => location.reload() }, '別のフォルダを開く'),
       S.dirHandle ? el('button', { onclick: async () => { closeModal(); $('#start').classList.remove('hidden'); await loadFromHandle(S.dirHandle); } }, '読み込み直す（追加した画像を反映）') : null),
     el('label', null, 'マイタグ'), el('button', { onclick: editCustom }, 'マイタグを編集'),
+    el('div', { class: 'hint', style: 'margin-top:12px' }, S.canWrite
+      ? `タグの控えは画像フォルダの「${BACKUP_NAME}」にも自動で保存しています（最終：${S.backupAt ? new Date(S.backupAt).toLocaleString() : 'まだ'}）。ブラウザのデータが消えても、同じフォルダを選び直せば戻ります。`
+      : 'このフォルダには控えを保存できません（書き込みが許可されていないか、ファイル選択で開いたため）。ときどき「タグを書き出す」で控えを取ってください。'),
     el('div', { class: 'hint', style: 'margin-top:12px' }, 'タグ・お気に入り・AI解析の結果は、このPCのこのブラウザに保存されます。元の画像は変更しません。'),
     el('div', { class: 'btns' }, el('button', { onclick: closeModal }, '閉じる')));
 };
@@ -1252,10 +1311,7 @@ importFile.onchange = async () => {
   importFile.value = '';
 };
 function exportData() {
-  const items = {};
-  for (const it of S.items) if (it.manual.size || it.rejected.size || it.fav || it.uses)
-    items[it.id.slice(S.root.length + 1)] = { manual: [...it.manual], rejected: [...it.rejected], fav: it.fav, uses: it.uses };
-  const blob = new Blob([JSON.stringify({ app: 'refboard', version: 1, root: S.root, exported: new Date().toISOString(), custom: S.custom, items }, null, 1)], { type: 'application/json' });
+  const blob = new Blob([JSON.stringify(buildBackup(), null, 1)], { type: 'application/json' });
   const a = el('a', { href: URL.createObjectURL(blob), download: `refboard-tags-${S.root}-${new Date().toISOString().slice(0, 10)}.json` });
   document.body.append(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(a.href), 5000);
 }
@@ -1289,13 +1345,24 @@ $('#btnOpen').onclick = async () => {
   // 他のページの中に埋め込まれて開かれた場合はフォルダ選択画面が使えないので、ファイル選択で読み込む
   let framed = false; try { framed = window.top !== window; } catch (e) { framed = true; }
   if (!window.showDirectoryPicker || framed) { $('#dirInput').click(); return; }
-  try { const h = await showDirectoryPicker({ id: 'refboard', mode: 'read' }); await loadFromHandle(h); }
+  try { const h = await showDirectoryPicker({ id: 'refboard', mode: 'readwrite' }); S.canWrite = true; await loadFromHandle(h); }
   catch (e) {
     if (e.name === 'SecurityError') { $('#dirInput').click(); return; }
     if (e.name !== 'AbortError') { $('#scanMsg').textContent = '開けませんでした: ' + e.message; console.error(e); }
   }
 };
 $('#dirInput').onchange = e => loadFromFiles(e.target.files);
+// 最初の画面に「このブラウザに保存したデータが消されにくいか」を出す
+async function showKeepInfo(hasLast) {
+  let persisted = null; try { persisted = await navigator.storage?.persisted?.(); } catch (e) {}
+  const box = $('#keepInfo'); box.innerHTML = '';
+  const line = (...k) => box.append(el('div', null, ...k));
+  if (persisted === true) line(el('b', null, '保存の状態：'), 'このブラウザのデータは消されにくい設定です。');
+  else line(el('b', null, '保存の状態：'), 'Chromeが空き容量などの都合で、このページのデータ（タグ・★・前回のフォルダ）を消すことがある設定です。',
+    'Chromeのメニュー（︙）から「ページをアプリとしてインストール」すると消されにくくなります。');
+  line('タグの控えは選んだ画像フォルダの「' + BACKUP_NAME + '」にも自動で保存します。データが消えても、同じフォルダを選び直せばタグが戻ります。');
+  if (!hasLast) line('前回のフォルダの記録がありません。「画像フォルダを選ぶ」から選び直してください（Chromeが編集の許可を聞いてきたら許可してください。画像は変更しません）。');
+}
 (async () => {
   try { await DB.open(); }
   catch (e) { $('#scanMsg').textContent = 'このブラウザでは保存領域が使えません: ' + e.message; return; }
@@ -1306,11 +1373,13 @@ $('#dirInput').onchange = e => loadFromFiles(e.target.files);
   $('#app').classList.toggle('nosb', !S.settings.sidebar);
   if (navigator.storage?.persist) navigator.storage.persist().catch(() => {});
   let last = null; try { last = await DB.get('kv', 'lastDir'); } catch (e) {}
+  showKeepInfo(!!last);
   if (last && last.queryPermission) {
     const b = $('#btnReopen'); b.textContent = `前回のフォルダ「${last.name}」を開く`; b.classList.remove('hidden');
     b.onclick = async () => {
       try {
-        if ((await last.queryPermission({ mode: 'read' })) !== 'granted' && (await last.requestPermission({ mode: 'read' })) !== 'granted') return;
+        S.canWrite = (await last.queryPermission({ mode: 'readwrite' })) === 'granted' || (await last.requestPermission({ mode: 'readwrite' })) === 'granted';
+        if (!S.canWrite && (await last.queryPermission({ mode: 'read' })) !== 'granted' && (await last.requestPermission({ mode: 'read' })) !== 'granted') return;
         await loadFromHandle(last);
       } catch (e) { $('#scanMsg').textContent = '開けませんでした。「画像フォルダを選ぶ」から選び直してください。'; console.error(e); }
     };
