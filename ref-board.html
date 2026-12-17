@@ -450,7 +450,7 @@ const DB = {
 
 /* ============ 状態 ============ */
 const S = {
-  root: '', dirHandle: null, canWrite: false, backupAt: '',
+  root: '', dirHandle: null, canWrite: false, backupAt: '', aiBackupStale: false, aiBackupBlocked: false,
   items: [], byId: new Map(),
   view: [], pos: [],
   settings: { tile: 220, theme: 'dark', sort: 'new', sens: 50, aiAuto: false, collapsed: {}, sidebar: true },
@@ -590,9 +590,10 @@ async function loadFromHandle(handle) {
   const backup = await readFolderBackup(handle);
   // 控えが壊れていて読めないときは、上書きして失わないよう書き込みを止める
   if (backup?.broken) S.canWrite = false;
-  await finishLoad(items.filter(Boolean), backup?.broken ? null : backup);
+  S.aiBackupBlocked = false;
+  await finishLoad(items.filter(Boolean), backup?.broken ? null : backup, () => readFolderAIBackup(handle));
   try { await DB.put('kv', 'lastDir', handle); } catch (e) {}
-  if (S.canWrite) await writeBackup();
+  if (S.canWrite) { await writeBackup(); if (S.aiBackupStale) writeAIBackup(); }
   else toast(backup?.broken ? `フォルダの「${BACKUP_NAME}」が読めなかったため、上書きしないよう控えの自動保存を止めています` : 'フォルダへの書き込みが許可されていないため、タグの控えはフォルダに保存されません', 7000);
 }
 async function loadFromFiles(files) {
@@ -601,9 +602,11 @@ async function loadFromFiles(files) {
   S.dirHandle = null; S.canWrite = false; S.root = list[0].webkitRelativePath.split('/')[0];
   const bk = [...files].find(f => f.name === BACKUP_NAME && f.webkitRelativePath.split('/').length === 2);
   let backup = null; if (bk) try { backup = JSON.parse(await bk.text()); } catch (e) { console.warn(e); }
-  await finishLoad(list.map(f => newItem(f.webkitRelativePath, f.size, f.lastModified, { file: f })), backup);
+  const ab = [...files].find(f => f.name === AI_BACKUP_NAME && f.webkitRelativePath.split('/').length === 2);
+  await finishLoad(list.map(f => newItem(f.webkitRelativePath, f.size, f.lastModified, { file: f })), backup,
+    ab ? async () => parseAIBackup(await ab.arrayBuffer()) : null);
 }
-async function finishLoad(items, backup) {
+async function finishLoad(items, backup, readAI) {
   $('#scanMsg').textContent = '保存済みのタグを読み込み中…';
   const saved = await DB.loadPrefix('items', S.root + '/');
   for (const it of items) {
@@ -626,6 +629,24 @@ async function finishLoad(items, backup) {
     }
     S.backupAt = backup.exported; await saveKV('backupAt:' + S.root, S.backupAt);
   }
+  // AI解析の結果：ブラウザに残っていない画像だけ、フォルダの控え（_refboard-ai.bin）から戻す
+  let aiRestored = 0; S.aiBackupStale = false;
+  const noEmb = items.filter(it => !it.emb);
+  if (readAI && noEmb.length) {
+    $('#scanMsg').textContent = 'AI解析の控えを読み込み中…';
+    let ai = null; try { ai = await readAI(); } catch (e) { console.warn(e); ai = { broken: true }; }
+    if (ai?.broken) S.aiBackupBlocked = true;
+    else if (ai) {
+      for (const it of noEmb) {
+        const r = ai.map.get(it.id.slice(S.root.length + 1));
+        if (!r || r.size !== it.size || r.mtime !== it.mtime) continue;
+        it.emb = r.emb; if (!it.w || !it.h) { it.w = r.w; it.h = r.h; }
+        markDirty(it); aiRestored++;
+      }
+    }
+  }
+  // 控えにない解析結果がブラウザにあれば、読み込み後に控えを書き直す
+  S.aiBackupStale = items.some(it => it.emb) && (noEmb.length < items.length || aiRestored < noEmb.length);
   for (const t of pool.values()) t.remove(); pool.clear(); S.sel.clear(); S.mode = null; Thumbs.bgIdx = 0;
   buildTags();
   if (TEXT) for (const it of items) computeSims(it);
@@ -633,7 +654,9 @@ async function finishLoad(items, backup) {
   $('#start').classList.add('hidden'); $('#app').classList.remove('hidden');
   document.title = `参考資料ボード - ${S.root}`;
   refresh();
-  toast(restored ? `${items.length}枚を読み込み、フォルダの控えから${restored}枚分のタグを戻しました` : `${items.length}枚を読み込みました`, restored ? 5000 : 2600);
+  const back = [restored ? `${restored}枚分のタグ` : '', aiRestored ? `${aiRestored}枚分のAI解析` : ''].filter(Boolean).join('と');
+  toast(back ? `${items.length}枚を読み込み、フォルダの控えから${back}を戻しました` : `${items.length}枚を読み込みました`, back ? 5000 : 2600);
+  if (S.aiBackupBlocked) toast(`フォルダの「${AI_BACKUP_NAME}」が読めなかったため、上書きしないようAI解析の控えの保存を止めています`, 7000);
   if (S.settings.aiAuto) AI.start();
   updateAIStatus();
   Thumbs.background();
@@ -684,7 +707,70 @@ async function writeBackup() {
   if (backupAgain) { backupAgain = false; writeBackup(); }
 }
 const backupSoon = debounce(writeBackup, 3000);
-addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') { flush(); writeBackup(); } });
+addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') { flush(); writeBackup(); if (S.aiBackupStale) writeAIBackup(); } });
+
+/* ============ AI解析の控え（モデルを取り直しても、全画像の解析はやり直さないように） ============ */
+// 形式：先頭4バイト＝見出しJSONのバイト数（LE）、見出しJSON、0で2バイト境界にそろえ、float16の埋め込みを1枚ずつ並べる。
+const AI_BACKUP_NAME = '_refboard-ai.bin';
+const f16buf = new Float32Array(1), f16int = new Uint32Array(f16buf.buffer);
+function toF16(v) {
+  f16buf[0] = v; const x = f16int[0], sign = (x >>> 16) & 0x8000;
+  let e = ((x >>> 23) & 0xff) - 112, m = x & 0x7fffff;
+  if (e <= 0) { if (e < -10) return sign; m |= 0x800000; const sh = 14 - e; return sign | ((m + (1 << (sh - 1))) >>> sh); }
+  if (e >= 31) return sign | 0x7c00;
+  return (sign | (e << 10) | (m >>> 13)) + ((m >>> 12) & 1);
+}
+function fromF16(h) {
+  const s = h & 0x8000 ? -1 : 1, e = (h >>> 10) & 0x1f, m = h & 0x3ff;
+  if (e === 0) return s * m * 5.960464477539063e-8;
+  if (e === 31) return m ? NaN : s * Infinity;
+  return s * (1 + m / 1024) * Math.pow(2, e - 15);
+}
+function buildAIBackup() {
+  const list = S.items.filter(it => it.emb); if (!list.length) return null;
+  const dim = list[0].emb.length, rows = [];
+  for (const it of list) if (it.emb.length === dim) rows.push(it);
+  const head = new TextEncoder().encode(JSON.stringify({ app: 'refboard-ai', version: 1, model: MODEL_KEY, dim, root: S.root,
+    exported: new Date().toISOString(), entries: rows.map(it => [it.id.slice(S.root.length + 1), it.size, it.mtime, it.w || 0, it.h || 0]) }));
+  const off = 4 + head.length + ((4 + head.length) % 2);
+  const buf = new ArrayBuffer(off + rows.length * dim * 2), dv = new DataView(buf);
+  dv.setUint32(0, head.length, true); new Uint8Array(buf, 4, head.length).set(head);
+  const data = new Uint16Array(buf, off);
+  rows.forEach((it, r) => { const o = r * dim; for (let i = 0; i < dim; i++) data[o + i] = toF16(it.emb[i]); });
+  return buf;
+}
+function parseAIBackup(buf) {
+  const dv = new DataView(buf), n = dv.getUint32(0, true);
+  const head = JSON.parse(new TextDecoder().decode(new Uint8Array(buf, 4, n)));
+  if (head.app !== 'refboard-ai') throw new Error('形式が違います');
+  if (head.model !== MODEL_KEY) return null; // 別のモデルの結果は使わない（上書きしてよい）
+  const off = 4 + n + ((4 + n) % 2), dim = head.dim;
+  if (buf.byteLength < off + head.entries.length * dim * 2) throw new Error('ファイルが途中までしかありません');
+  const data = new Uint16Array(buf, off, head.entries.length * dim), map = new Map();
+  head.entries.forEach(([rel, size, mtime, w, h], r) => {
+    const e = new Float32Array(dim); for (let i = 0; i < dim; i++) e[i] = fromF16(data[r * dim + i]);
+    map.set(rel, { size, mtime, w, h, emb: e });
+  });
+  return { map };
+}
+async function readFolderAIBackup(handle) {
+  try { const fh = await handle.getFileHandle(AI_BACKUP_NAME); return parseAIBackup(await (await fh.getFile()).arrayBuffer()); }
+  catch (e) { if (e.name === 'NotFoundError') return null; console.warn('AI解析の控えを読めませんでした', e); return { broken: true }; }
+}
+let aiBackupBusy = false;
+async function writeAIBackup() {
+  if (!S.dirHandle || !S.canWrite || S.aiBackupBlocked || aiBackupBusy) return;
+  const buf = buildAIBackup(); if (!buf) return;
+  aiBackupBusy = true; S.aiBackupStale = false;
+  try {
+    const fh = await S.dirHandle.getFileHandle(AI_BACKUP_NAME, { create: true });
+    const w = await fh.createWritable(); await w.write(buf); await w.close();
+  } catch (e) { S.aiBackupStale = true; console.error(e); toast('AI解析の控えの保存に失敗しました: ' + e.message, 5000); }
+  aiBackupBusy = false;
+}
+// 解析中は数千枚分を毎回書かないよう、1分ごとにまとめて書く（解析が終わったときにも書く）
+let aiBackupTimer = null;
+function aiBackupSoon() { if (!aiBackupTimer) aiBackupTimer = setTimeout(() => { aiBackupTimer = null; writeAIBackup(); }, 60000); }
 const saveSettings = debounce(() => saveKV('settings', S.settings), 300);
 
 /* ============ 絞り込みと並び替え ============ */
@@ -958,7 +1044,7 @@ const AI = {
   async pump() {
     if (this.busy || this.paused || this.state !== 'ready') return;
     const it = this.next();
-    if (!it) { updateAIStatus(); return; }
+    if (!it) { updateAIStatus(); if (S.aiBackupStale) writeAIBackup(); return; }
     this.busy = true;
     try {
       const file = await getFile(it);
@@ -966,6 +1052,7 @@ const AI = {
       it.emb = r.emb;
       if (r.dims && (!it.w || !it.h)) { it.w = r.dims[0]; it.h = r.dims[1]; relayoutSoon(); }
       computeSims(it); computeTags(it); markDirty(it); this.done++;
+      S.aiBackupStale = true; aiBackupSoon();
       refreshAI();
     } catch (e) { it.aiFail = true; console.warn('AI解析に失敗', it.id, e); }
     this.busy = false; updateAIStatus();
@@ -1284,7 +1371,7 @@ $('#btnMenu').onclick = () => {
       S.dirHandle ? el('button', { onclick: async () => { closeModal(); $('#start').classList.remove('hidden'); await loadFromHandle(S.dirHandle); } }, '読み込み直す（追加した画像を反映）') : null),
     el('label', null, 'マイタグ'), el('button', { onclick: editCustom }, 'マイタグを編集'),
     el('div', { class: 'hint', style: 'margin-top:12px' }, S.canWrite
-      ? `タグの控えは画像フォルダの「${BACKUP_NAME}」にも自動で保存しています（最終：${S.backupAt ? new Date(S.backupAt).toLocaleString() : 'まだ'}）。ブラウザのデータが消えても、同じフォルダを選び直せば戻ります。`
+      ? `タグの控えは画像フォルダの「${BACKUP_NAME}」にも自動で保存しています（最終：${S.backupAt ? new Date(S.backupAt).toLocaleString() : 'まだ'}）。AI解析の結果も「${AI_BACKUP_NAME}」に控えるので、ブラウザのデータが消えても、同じフォルダを選び直せば戻ります（AIモデルだけは再ダウンロードになります）。`
       : 'このフォルダには控えを保存できません（書き込みが許可されていないか、ファイル選択で開いたため）。ときどき「タグを書き出す」で控えを取ってください。'),
     el('div', { class: 'hint', style: 'margin-top:12px' }, 'タグ・お気に入り・AI解析の結果は、このPCのこのブラウザに保存されます。元の画像は変更しません。'),
     el('div', { class: 'btns' }, el('button', { onclick: closeModal }, '閉じる')));
@@ -1360,7 +1447,7 @@ async function showKeepInfo(hasLast) {
   if (persisted === true) line(el('b', null, '保存の状態：'), 'このブラウザのデータは消されにくい設定です。');
   else line(el('b', null, '保存の状態：'), 'Chromeが空き容量などの都合で、このページのデータ（タグ・★・前回のフォルダ）を消すことがある設定です。',
     'Chromeのメニュー（︙）から「ページをアプリとしてインストール」すると消されにくくなります。');
-  line('タグの控えは選んだ画像フォルダの「' + BACKUP_NAME + '」にも自動で保存します。データが消えても、同じフォルダを選び直せばタグが戻ります。');
+  line('タグの控えは選んだ画像フォルダの「' + BACKUP_NAME + '」、AI解析の結果は「' + AI_BACKUP_NAME + '」にも自動で保存します。データが消えても、同じフォルダを選び直せば戻ります（AIモデルだけは再ダウンロードになります）。');
   if (!hasLast) line('前回のフォルダの記録がありません。「画像フォルダを選ぶ」から選び直してください（Chromeが編集の許可を聞いてきたら許可してください。画像は変更しません）。');
 }
 (async () => {
