@@ -86,16 +86,21 @@ header .grow{flex:1}
 
 #lb{position:fixed;inset:0;z-index:40;background:rgba(10,10,10,.96);display:grid;grid-template-columns:1fr 320px}
 :root[data-theme=light] #lb{background:rgba(225,225,225,.98)}
-#lbView{position:relative;overflow:hidden;cursor:grab}
-#lbView.drag{cursor:grabbing}
-#lbImg{position:absolute;left:0;top:0;transform-origin:50% 50%;user-select:none;-webkit-user-drag:none;max-width:none}
-#lbImg.flip{scale:-1 1}
-#lbView.gray #lbImg{filter:grayscale(1)}
+#lbView,#lbPin{position:relative;overflow:hidden;cursor:grab}
+#lbView.drag,#lbPin.drag{cursor:grabbing}
+#lbImg,#lbPinImg{position:absolute;left:0;top:0;transform-origin:50% 50%;user-select:none;-webkit-user-drag:none;max-width:none}
+#lbImg.flip,#lbPinImg.flip{scale:-1 1}
+#lbView.gray #lbImg,#lbPin.gray #lbPinImg{filter:grayscale(1)}
+/* 2枚並べ：左に固定した画像 */
+#lb.pinned{grid-template-columns:1fr 1fr 320px}
+#lb:not(.pinned) #lbPin{display:none}
+#lbPin{border-right:2px solid var(--line)}
+#lb.pinned .act{box-shadow:inset 0 0 0 2px var(--accent)}
 #lbSide{background:var(--panel);border-left:1px solid var(--line);overflow:auto;padding:12px}
 #lbSide h2{font-size:13px;margin:0 0 4px;word-break:break-all}
-#lbNav{position:absolute;left:12px;top:12px;display:flex;gap:6px;z-index:2}
-#lbNav button{background:rgba(40,40,40,.8);color:#fff;border-color:#555}
-#lbNav button.on{background:var(--accent);border-color:var(--accent)}
+#lbNav,#lbPinNav{position:absolute;left:12px;top:12px;display:flex;flex-wrap:wrap;gap:6px;z-index:2}
+#lbNav button,#lbPinNav button{background:rgba(40,40,40,.8);color:#fff;border-color:#555}
+#lbNav button.on,#lbPinNav button.on{background:var(--accent);border-color:var(--accent)}
 #lbSim{display:grid;grid-template-columns:repeat(3,1fr);gap:4px;margin-top:6px}
 #lbSim img{width:100%;aspect-ratio:1;object-fit:cover;border-radius:4px;cursor:pointer;background:var(--tile)}
 .kbd{font-size:11px;color:var(--sub)}
@@ -166,6 +171,16 @@ header .grow{flex:1}
 </div>
 
 <div id="lb" class="hidden">
+  <div id="lbPin">
+    <div id="lbPinNav">
+      <button id="lbUnpin" title="固定を外して1枚表示に戻す (P)">✕ 固定を外す</button>
+      <button id="lbPinFit" title="全体表示 (0)">全体</button>
+      <button id="lbPin100" title="等倍 (1)">等倍</button>
+      <button id="lbPinFlip" title="左右反転 (H)">反転</button>
+      <button id="lbPinGray" title="白黒 (G)">白黒</button>
+    </div>
+    <img id="lbPinImg" alt="">
+  </div>
   <div id="lbView">
     <div id="lbNav">
       <button id="lbClose" title="閉じる (Esc)">✕</button>
@@ -175,6 +190,7 @@ header .grow{flex:1}
       <button id="lb100" title="等倍 (1)">等倍</button>
       <button id="lbFlip" title="左右反転 (H)">反転</button>
       <button id="lbGray" title="白黒 (G)">白黒</button>
+      <button id="lbPinBtn" title="今の画像を左に固定して、右で別の画像と見比べる (P)">左に固定</button>
     </div>
     <img id="lbImg" alt="">
   </div>
@@ -202,6 +218,10 @@ async function load() {
     if (ad) { if (ad.features.has('shader-f16')) combos.push(['webgpu', 'fp16']); combos.push(['webgpu', 'fp32']); }
   } catch (e) {}
   combos.push(['wasm', 'q8'], ['wasm', 'fp32']);
+  // ブラウザに保存済みのモデルがあるか（あっても読み込みの進み具合は出るので、表示を分けるため）
+  let cached = false;
+  try { const ks = await (await caches.open('transformers-cache')).keys(); cached = ks.some(r => r.url.includes('/onnx/vision_model')); } catch (e) {}
+  postMessage({ type: 'cacheinfo', cached });
   tok = await AutoTokenizer.from_pretrained(MODEL, { progress_callback: progress });
   proc = await AutoProcessor.from_pretrained(MODEL, { progress_callback: progress });
   let err;
@@ -1012,6 +1032,7 @@ const AI = {
       if (p.status === 'done' && p.file && this.files.has(p.file)) { const f = this.files.get(p.file); f[0] = f[1]; }
       updateAIStatus(); return;
     }
+    if (m.type === 'cacheinfo') { this.cached = m.cached; updateAIStatus(); return; }
     if (m.type === 'ready') { this.info = m; await this.prepareText(); return; }
     const r = this.reqs.get(m.reqId);
     if (m.type === 'error') {
@@ -1066,7 +1087,8 @@ function updateAIStatus() {
   if (AI.state === 'error') { s.textContent = AI.err; b.textContent = 'AIを再試行'; b.classList.remove('hidden'); return; }
   if (AI.state === 'loading') {
     let l = 0, t = 0; for (const [a, c] of AI.files.values()) { l += a; t += c; }
-    s.textContent = t ? `AIモデルを準備中… ${fmtMB(l)} / ${fmtMB(t)}（初回のみ）` : 'AIモデルを準備中…';
+    s.textContent = AI.cached ? '保存済みのAIモデルを読み込み中…' + (t ? ` ${Math.floor(l / t * 100)}%` : '')
+      : t ? `AIモデルをダウンロード中… ${fmtMB(l)} / ${fmtMB(t)}（初回のみ）` : 'AIモデルを準備中…';
     b.classList.add('hidden'); return;
   }
   const total = S.items.length, n = S.items.filter(it => it.emb).length;
@@ -1217,10 +1239,11 @@ const Lightbox = {
     this.fitted = false;
     this.renderSide();
   },
-  close() { $('#lb').classList.add('hidden'); if (this.url) URL.revokeObjectURL(this.url); this.url = null; this.it = null; renderTiles(true); },
+  close() { Pin.clear(); $('#lb').classList.add('hidden'); if (this.url) URL.revokeObjectURL(this.url); this.url = null; this.it = null; renderTiles(true); },
   step(d) { const i = S.view.indexOf(this.it); const n = S.view[i + d]; if (n) this.open(n); },
+  view: '#lbView', imgSel: '#lbImg',
   fit() {
-    const v = $('#lbView'); const W = v.clientWidth, H = v.clientHeight;
+    const v = $(this.view); const W = v.clientWidth, H = v.clientHeight;
     const nw = this.nw || 1, nh = this.nh || 1;
     // 表示中がサムネイルでも、元画像の大きさを基準に「全体表示（拡大はしない）」にする
     const rw = this.it?.w || nw, rh = this.it?.h || nh;
@@ -1229,11 +1252,11 @@ const Lightbox = {
     this.x = (W - nw * this.z) / 2; this.y = TOP + (H - TOP - 12 - nh * this.z) / 2; this.apply();
   },
   actual() {
-    const v = $('#lbView'); const k = this.it?.w && this.nw ? this.it.w / this.nw : 1;
+    const v = $(this.view); const k = this.it?.w && this.nw ? this.it.w / this.nw : 1;
     const z = k, cx = v.clientWidth / 2, cy = v.clientHeight / 2;
     this.x = cx - (cx - this.x) * z / this.z; this.y = cy - (cy - this.y) * z / this.z; this.z = z; this.apply();
   },
-  apply() { const i = $('#lbImg'); i.style.width = this.nw * this.z + 'px'; i.style.height = this.nh * this.z + 'px'; i.style.translate = `${this.x}px ${this.y}px`; },
+  apply() { const i = $(this.imgSel); i.style.width = this.nw * this.z + 'px'; i.style.height = this.nh * this.z + 'px'; i.style.translate = `${this.x}px ${this.y}px`; },
   renderSide() {
     const it = this.it; if (!it) return;
     const side = $('#lbSide'); side.innerHTML = '';
@@ -1264,7 +1287,7 @@ const Lightbox = {
       rejected.length ? el('div', { style: 'margin-top:8px' }, el('div', { class: 'hint' }, '外したAIタグ（クリックで戻す）'), el('div', { class: 'chips' }, rejected)) : null,
       el('h3', { style: 'font-size:12px;color:var(--sub);margin:16px 0 0' }, '似ている画像'),
       it.emb ? el('div', { id: 'lbSim' }) : el('div', { class: 'hint' }, 'AI解析が済むと表示されます'),
-      el('div', { class: 'kbd', style: 'margin-top:16px' }, '← → 移動 / ホイール 拡大縮小 / ドラッグ 移動 / 0 全体 / 1 等倍 / H 反転 / G 白黒 / F お気に入り / S 似た画像 / Esc 閉じる'),
+      el('div', { class: 'kbd', style: 'margin-top:16px' }, '← → 移動 / ホイール 拡大縮小 / ドラッグ 移動 / 0 全体 / 1 等倍 / H 反転 / G 白黒 / F お気に入り / S 似た画像 / P 左に固定して2枚並べる（0・1・H・G は最後にさわった側に効く） / Esc 閉じる'),
     ].filter(Boolean));
     if (it.emb) {
       const box = $('#lbSim');
@@ -1278,31 +1301,78 @@ const Lightbox = {
   },
   similarBoard() { if (!this.it?.emb) return; S.mode = { type: 'sim', ref: this.it.id }; this.close(); $('#main').scrollTop = 0; refresh(); },
 };
-function toggleFlip() { $('#lbFlip').classList.toggle('on', $('#lbImg').classList.toggle('flip')); }
-function toggleGray() { $('#lbGray').classList.toggle('on', $('#lbView').classList.toggle('gray')); }
+// 左に固定した画像（2枚並べ）。拡大・移動・反転・白黒は右と別々
+const Pin = {
+  it: null, url: null, z: 1, x: 0, y: 0, nw: 0, nh: 0, view: '#lbPin', imgSel: '#lbPinImg',
+  fit: Lightbox.fit, actual: Lightbox.actual, apply: Lightbox.apply,
+  set(it) {
+    if (!it) return;
+    this.clear(); this.it = it;
+    $('#lb').classList.add('pinned');
+    const img = $('#lbPinImg');
+    const thumb = Thumbs.cached(it); if (thumb) img.src = thumb;
+    getFile(it).then(f => { if (this.it !== it) return; this.url = URL.createObjectURL(f); img.src = this.url; });
+    img.onload = () => { this.nw = img.naturalWidth; this.nh = img.naturalHeight; if (img.src === this.url || !this.fitted) this.fit(); this.fitted = img.src === this.url; };
+    this.fitted = false;
+    // 右側は幅が変わるので合わせ直す。続けて右で別の画像を選べるよう、右を操作対象に
+    requestAnimationFrame(() => { if (Lightbox.it) Lightbox.fit(); });
+    setActive('main');
+  },
+  clear() {
+    if (!this.it && !$('#lb').classList.contains('pinned')) return;
+    if (this.url) URL.revokeObjectURL(this.url); this.url = null; this.it = null;
+    const img = $('#lbPinImg'); img.onload = null; img.removeAttribute('src'); img.classList.remove('flip');
+    $('#lbPin').classList.remove('gray'); $('#lbPinFlip').classList.remove('on'); $('#lbPinGray').classList.remove('on');
+    const was = $('#lb').classList.contains('pinned'); $('#lb').classList.remove('pinned'); setActive('main');
+    if (was) requestAnimationFrame(() => { if (Lightbox.it) Lightbox.fit(); });
+  },
+};
+// 最後にさわった側（キー操作 0/1/H/G の対象）
+let lbActive = 'main';
+function setActive(side) { lbActive = side; $('#lbView').classList.toggle('act', side === 'main'); $('#lbPin').classList.toggle('act', side === 'pin'); }
+const activePane = () => lbActive === 'pin' && Pin.it ? Pin : Lightbox;
+function toggleFlip(side) {
+  const pin = (side || (lbActive === 'pin' && Pin.it ? 'pin' : 'main')) === 'pin';
+  $(pin ? '#lbPinFlip' : '#lbFlip').classList.toggle('on', $(pin ? '#lbPinImg' : '#lbImg').classList.toggle('flip'));
+}
+function toggleGray(side) {
+  const pin = (side || (lbActive === 'pin' && Pin.it ? 'pin' : 'main')) === 'pin';
+  $(pin ? '#lbPinGray' : '#lbGray').classList.toggle('on', $(pin ? '#lbPin' : '#lbView').classList.toggle('gray'));
+}
 async function simThumb(it, img) {
   try { const r = await Thumbs.rec(it); const u = URL.createObjectURL(r.blob); img.onload = () => URL.revokeObjectURL(u); img.src = u; } catch (e) {}
 }
-(() => {
-  const v = $('#lbView'); let drag = null;
+// 拡大・移動の操作を左右の欄それぞれに付ける
+function bindPane(v, L, side) {
+  let drag = null;
   v.addEventListener('wheel', e => {
-    e.preventDefault(); const L = Lightbox; const r = v.getBoundingClientRect();
-    const mx = e.clientX - r.left, my = e.clientY - r.top, k = Math.exp(-e.deltaY * 0.0015);
+    e.preventDefault(); setActive(side); const r = v.getBoundingClientRect();
+    const mx = e.clientX - r.left, my = e.clientY - r.top, k = Math.exp(-Math.max(-100, Math.min(100, e.deltaY)) * 0.0006); // ホイール1目盛りで約6%（細かく刻む）
     const z = Math.min(Math.max(L.z * k, 0.02), 40);
     L.x = mx - (mx - L.x) * z / L.z; L.y = my - (my - L.y) * z / L.z; L.z = z; L.apply();
   }, { passive: false });
-  v.addEventListener('pointerdown', e => { if (e.target.closest('button')) return; drag = { x: e.clientX, y: e.clientY, ox: Lightbox.x, oy: Lightbox.y, moved: false }; v.setPointerCapture(e.pointerId); v.classList.add('drag'); });
-  v.addEventListener('pointermove', e => { if (!drag) return; Lightbox.x = drag.ox + e.clientX - drag.x; Lightbox.y = drag.oy + e.clientY - drag.y; Lightbox.apply(); });
+  v.addEventListener('pointerdown', e => { setActive(side); if (e.target.closest('button')) return; drag = { x: e.clientX, y: e.clientY, ox: L.x, oy: L.y, moved: false }; v.setPointerCapture(e.pointerId); v.classList.add('drag'); });
+  v.addEventListener('pointermove', e => { if (!drag) return; L.x = drag.ox + e.clientX - drag.x; L.y = drag.oy + e.clientY - drag.y; L.apply(); });
   v.addEventListener('pointerup', () => { drag = null; v.classList.remove('drag'); });
-  v.addEventListener('dblclick', e => { if (!e.target.closest('button')) Lightbox.fit(); });
+  v.addEventListener('dblclick', e => { if (!e.target.closest('button')) L.fit(); });
+}
+(() => {
+  bindPane($('#lbView'), Lightbox, 'main');
+  bindPane($('#lbPin'), Pin, 'pin');
   $('#lbClose').onclick = () => Lightbox.close();
   $('#lbPrev').onclick = () => Lightbox.step(-1);
   $('#lbNext').onclick = () => Lightbox.step(1);
   $('#lbFit').onclick = () => Lightbox.fit();
   $('#lb100').onclick = () => Lightbox.actual();
-  $('#lbFlip').onclick = toggleFlip;
-  $('#lbGray').onclick = toggleGray;
-  addEventListener('resize', () => { if (Lightbox.it) Lightbox.fit(); });
+  $('#lbFlip').onclick = () => toggleFlip('main');
+  $('#lbGray').onclick = () => toggleGray('main');
+  $('#lbPinBtn').onclick = () => Pin.set(Lightbox.it);
+  $('#lbUnpin').onclick = () => Pin.clear();
+  $('#lbPinFit').onclick = () => Pin.fit();
+  $('#lbPin100').onclick = () => Pin.actual();
+  $('#lbPinFlip').onclick = () => toggleFlip('pin');
+  $('#lbPinGray').onclick = () => toggleGray('pin');
+  addEventListener('resize', () => { if (Lightbox.it) Lightbox.fit(); if (Pin.it) Pin.fit(); });
 })();
 addEventListener('keydown', e => {
   if (e.target.matches('input,select,textarea')) {
@@ -1315,8 +1385,9 @@ addEventListener('keydown', e => {
     if (k === 'escape') Lightbox.close();
     else if (k === 'arrowleft') Lightbox.step(-1);
     else if (k === 'arrowright') Lightbox.step(1);
-    else if (k === '0') Lightbox.fit();
-    else if (k === '1') Lightbox.actual();
+    else if (k === '0') activePane().fit();
+    else if (k === '1') activePane().actual();
+    else if (k === 'p') { if (Pin.it) Pin.clear(); else Pin.set(Lightbox.it); }
     else if (k === 'h') toggleFlip();
     else if (k === 'g') toggleGray();
     else if (k === 'f') toggleFav([Lightbox.it]);
