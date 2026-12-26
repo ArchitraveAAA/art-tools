@@ -52,6 +52,7 @@ header .grow{flex:1}
 .chip.ex{background:var(--ex);border-color:var(--ex);color:#fff;text-decoration:line-through}
 .chip.zero{opacity:.35}
 .chip.ai{border-style:dashed}
+.chip.muse{border-style:dashed;border-color:#b98cff}
 .chip .x{opacity:.6;margin-left:2px}
 .chip .x:hover{opacity:1}
 .hint{color:var(--sub);font-size:11px;line-height:1.5}
@@ -285,6 +286,18 @@ const VOCAB = [
     ['paint', '絵画', ['an oil painting', 'a watercolor painting']],
     ['cg', '3DCG', ['a 3D render', 'a CGI render']],
     ['manga', '漫画', ['a manga page with panels', 'a comic page']],
+    ['logo', 'ロゴ・デザイン', ['a logo design', 'a graphic design with typography']],
+  ]},
+  /* 画風・題材はCLIPでは付けない（説明文なし）。Museが付けた候補を _refboard-muse.json から読む */
+  { id: 'style', label: '画風', mode: 'multi', tags: [
+    ['anime', 'アニメ塗り', []], ['brush', 'ブラシ塗り', []], ['thick', '厚塗り', []], ['line', '線画主体', []],
+    ['flat', 'ベタ塗り・フラット', []], ['retro', 'レトロ・昭和平成風', []], ['pop', 'ポップ・カラフル', []],
+    ['pastel', 'パステル・淡色', []], ['chibi', 'デフォルメ・ちび', []], ['pixel', 'ドット絵', []],
+  ]},
+  { id: 'theme', label: '題材', mode: 'multi', tags: [
+    ['daily', '日常・学園', []], ['city', '街・都会', []], ['nature', '自然・季節', []], ['fantasy', 'ファンタジー', []],
+    ['scifi', 'SF・サイバー', []], ['wa', '和風', []], ['chuka', '中華風', []], ['horror', 'ホラー・ダーク', []],
+    ['yume', 'ゆめかわ・ファンシー', []], ['retroitem', 'レトロ家電・小物', []],
   ]},
   { id: 'subj', label: '被写体', mode: 'multi', tags: [
     ['person', '人物', ['a person', 'a human figure']],
@@ -569,7 +582,7 @@ function computeTags(it, th = thresholds()) {
   }
   it.ai = ai;
   const all = new Set();
-  for (const id of [...it.manual, ...it.dirTags, ...ai]) if (!it.rejected.has(id) && TAGS.has(id)) all.add(id);
+  for (const id of [...it.manual, ...it.dirTags, ...ai, ...(it.muse || [])]) if (!it.rejected.has(id) && TAGS.has(id)) all.add(id);
   it.tags = all;
 }
 function recomputeAll() { const th = thresholds(); for (const it of S.items) computeTags(it, th); }
@@ -586,7 +599,7 @@ function newItem(path, size, mtime, src) {
   return {
     id: path, name: parts[parts.length - 1], dirTags: parts.slice(1, -1).map(p => 'dir:' + p),
     size, mtime, w: 0, h: 0, manual: new Set(), rejected: new Set(), fav: false, uses: 0, emb: null, sims: null,
-    ai: new Set(), tags: new Set(), ...src,
+    ai: new Set(), muse: new Set(), tags: new Set(), ...src,
   };
 }
 async function loadFromHandle(handle) {
@@ -608,6 +621,7 @@ async function loadFromHandle(handle) {
   let next = 0;
   await Promise.all(Array.from({ length: 16 }, async () => { while (next < found.length) { const i = next++; try { await work(i); } catch (e) { console.warn(e); } } }));
   const backup = await readFolderBackup(handle);
+  S.museData = await readMuseFile(() => handle.getFileHandle(MUSE_NAME).then(h => h.getFile()));
   // 控えが壊れていて読めないときは、上書きして失わないよう書き込みを止める
   if (backup?.broken) S.canWrite = false;
   S.aiBackupBlocked = false;
@@ -623,6 +637,8 @@ async function loadFromFiles(files) {
   const bk = [...files].find(f => f.name === BACKUP_NAME && f.webkitRelativePath.split('/').length === 2);
   let backup = null; if (bk) try { backup = JSON.parse(await bk.text()); } catch (e) { console.warn(e); }
   const ab = [...files].find(f => f.name === AI_BACKUP_NAME && f.webkitRelativePath.split('/').length === 2);
+  const mf = [...files].find(f => f.name === MUSE_NAME && f.webkitRelativePath.split('/').length === 2);
+  S.museData = mf ? await readMuseFile(async () => mf) : null;
   await finishLoad(list.map(f => newItem(f.webkitRelativePath, f.size, f.lastModified, { file: f })), backup,
     ab ? async () => parseAIBackup(await ab.arrayBuffer()) : null);
 }
@@ -636,6 +652,12 @@ async function finishLoad(items, backup, readAI) {
     if (r.size === it.size && r.mtime === it.mtime) { it.w = r.w || 0; it.h = r.h || 0; it.emb = r.emb || null; }
   }
   S.items = items; S.byId = new Map(items.map(it => [it.id, it]));
+  // Museが付けた画風・題材の候補（確定するまでは点線のタグ。確定すると手動のタグになる）
+  let museN = 0;
+  for (const [rel, tags] of Object.entries(S.museData?.items || {})) {
+    const it = S.byId.get(S.root + '/' + rel); if (!it || !Array.isArray(tags)) continue;
+    it.muse = new Set(tags.filter(t => typeof t === 'string' && /^(style|theme):/.test(t))); if (it.muse.size) museN++;
+  }
   S.backupAt = (await DB.get('kv', 'backupAt:' + S.root).catch(() => '')) || '';
   // フォルダの控えのほうが新しい（＝ブラウザのデータが消えた、または別のブラウザで編集した）ときは控えから戻す
   let restored = 0;
@@ -676,6 +698,7 @@ async function finishLoad(items, backup, readAI) {
   refresh();
   const back = [restored ? `${restored}枚分のタグ` : '', aiRestored ? `${aiRestored}枚分のAI解析` : ''].filter(Boolean).join('と');
   toast(back ? `${items.length}枚を読み込み、フォルダの控えから${back}を戻しました` : `${items.length}枚を読み込みました`, back ? 5000 : 2600);
+  if (museN) setTimeout(() => toast(`Museの画風・題材の候補を${museN}枚分読み込みました（点線のタグ。拡大表示でクリックすると確定）`, 5000), 2700);
   if (S.aiBackupBlocked) toast(`フォルダの「${AI_BACKUP_NAME}」が読めなかったため、上書きしないようAI解析の控えの保存を止めています`, 7000);
   if (S.settings.aiAuto) AI.start();
   updateAIStatus();
@@ -732,6 +755,12 @@ addEventListener('visibilitychange', () => { if (document.visibilityState === 'h
 /* ============ AI解析の控え（モデルを取り直しても、全画像の解析はやり直さないように） ============ */
 // 形式：先頭4バイト＝見出しJSONのバイト数（LE）、見出しJSON、0で2バイト境界にそろえ、float16の埋め込みを1枚ずつ並べる。
 const AI_BACKUP_NAME = '_refboard-ai.bin';
+/* Museのタグ候補（クラウドのClaudeが書く。ボードは読むだけ） {app:'refboard-muse', version:1, items:{相対パス:[タグID]}} */
+const MUSE_NAME = '_refboard-muse.json';
+async function readMuseFile(getFile) {
+  try { const d = JSON.parse(await (await getFile()).text()); return d && d.app === 'refboard-muse' ? d : null; }
+  catch (e) { if (e.name !== 'NotFoundError') console.warn('Museの候補を読めませんでした', e); return null; }
+}
 const f16buf = new Float32Array(1), f16int = new Uint32Array(f16buf.buffer);
 function toF16(v) {
   f16buf[0] = v; const x = f16int[0], sign = (x >>> 16) & 0x8000;
@@ -1207,7 +1236,7 @@ $('#selAll').onclick = () => { for (const it of S.view) S.sel.add(it.id); render
 $('#selClear').onclick = () => { S.sel.clear(); renderTiles(true); renderSelbar(); };
 function removeTag(it, t) {
   if (it.manual.has(t)) it.manual.delete(t);
-  if (it.ai.has(t)) it.rejected.add(t);
+  if (it.ai.has(t) || it.muse?.has(t)) it.rejected.add(t);
   computeTags(it); markDirty(it);
 }
 function finishDrawing() {
@@ -1261,9 +1290,12 @@ const Lightbox = {
     const it = this.it; if (!it) return;
     const side = $('#lbSide'); side.innerHTML = '';
     const chips = [...it.tags].sort((a, b) => GROUPS.indexOf(groupOf(a)) - GROUPS.indexOf(groupOf(b))).map(t => {
-      const tg = TAGS.get(t), isAI = it.ai.has(t) && !it.manual.has(t), isDir = tg.group === 'dir';
-      return el('span', { class: 'chip' + (isAI ? ' ai' : ''), title: isAI ? 'AIが付けたタグ' : isDir ? 'フォルダ名から' : '手動で付けたタグ' },
-        (isDir ? '📁 ' : '') + tg.label,
+      const tg = TAGS.get(t), isDir = tg.group === 'dir';
+      const isMuse = it.muse.has(t) && !it.manual.has(t), isAI = !isMuse && it.ai.has(t) && !it.manual.has(t);
+      const confirm1 = isMuse ? e => { if (e.target.classList.contains('x')) return; it.manual.add(t); computeTags(it); markDirty(it); this.renderSide(); refreshSoon(); } : null;
+      return el('span', { class: 'chip' + (isAI ? ' ai' : '') + (isMuse ? ' muse' : ''), onclick: confirm1,
+        title: isMuse ? 'Museの候補（クリックで確定、✕で外す）' : isAI ? 'AIが付けたタグ' : isDir ? 'フォルダ名から' : '手動で付けたタグ' },
+        (isDir ? '📁 ' : '') + (isMuse ? '？' : '') + tg.label,
         isDir ? null : el('span', { class: 'x', title: '外す', onclick: () => { removeTag(it, t); this.renderSide(); refreshSoon(); } }, '✕'));
     });
     const rejected = [...it.rejected].filter(t => TAGS.has(t)).map(t => el('span', { class: 'chip zero', title: 'クリックで戻す', onclick: () => { it.rejected.delete(t); computeTags(it); markDirty(it); this.renderSide(); refreshSoon(); } }, TAGS.get(t).label));
@@ -1283,8 +1315,10 @@ const Lightbox = {
         el('button', { class: it.fav ? 'primary' : '', onclick: () => toggleFav([it]) }, it.fav ? '★ お気に入り' : '☆ お気に入り'),
         el('button', { onclick: () => this.similarBoard(), disabled: !it.emb }, '似た画像をボードで')),
       el('div', { class: 'chips' }, chips.length ? chips : el('span', { class: 'hint' }, 'タグはまだありません')),
+      [...it.muse].some(t => !it.manual.has(t) && !it.rejected.has(t))
+        ? el('div', { style: 'margin-top:6px' }, el('button', { onclick: () => { for (const t of it.muse) if (!it.rejected.has(t)) it.manual.add(t); computeTags(it); markDirty(it); this.renderSide(); refreshSoon(); } }, 'Museの候補をすべて確定')) : null,
       el('div', { style: 'margin-top:8px' }, inp),
-      rejected.length ? el('div', { style: 'margin-top:8px' }, el('div', { class: 'hint' }, '外したAIタグ（クリックで戻す）'), el('div', { class: 'chips' }, rejected)) : null,
+      rejected.length ? el('div', { style: 'margin-top:8px' }, el('div', { class: 'hint' }, '外したAI・Museのタグ（クリックで戻す）'), el('div', { class: 'chips' }, rejected)) : null,
       el('h3', { style: 'font-size:12px;color:var(--sub);margin:16px 0 0' }, '似ている画像'),
       it.emb ? el('div', { id: 'lbSim' }) : el('div', { class: 'hint' }, 'AI解析が済むと表示されます'),
       el('div', { class: 'kbd', style: 'margin-top:16px' }, '← → 移動 / ホイール 拡大縮小 / ドラッグ 移動 / 0 全体 / 1 等倍 / H 反転 / G 白黒 / F お気に入り / S 似た画像 / P 左に固定して2枚並べる（0・1・H・G は最後にさわった側に効く） / Esc 閉じる'),
