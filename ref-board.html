@@ -52,7 +52,6 @@ header .grow{flex:1}
 .chip.ex{background:var(--ex);border-color:var(--ex);color:#fff;text-decoration:line-through}
 .chip.zero{opacity:.35}
 .chip.ai{border-style:dashed}
-.chip.muse{border-style:dashed;border-color:#b98cff}
 .chip .x{opacity:.6;margin-left:2px}
 .chip .x:hover{opacity:1}
 .hint{color:var(--sub);font-size:11px;line-height:1.5}
@@ -288,7 +287,7 @@ const VOCAB = [
     ['manga', '漫画', ['a manga page with panels', 'a comic page']],
     ['logo', 'ロゴ・デザイン', ['a logo design', 'a graphic design with typography']],
   ]},
-  /* 画風・題材はCLIPでは付けない（説明文なし）。Museが付けた候補を _refboard-muse.json から読む */
+  /* 画風・題材はCLIPでは付けない（説明文なし）。Museが付けたタグを _refboard-muse.json から読む */
   { id: 'style', label: '画風', mode: 'multi', tags: [
     ['anime', 'アニメ塗り', []], ['brush', 'ブラシ塗り', []], ['thick', '厚塗り', []], ['line', '線画主体', []],
     ['flat', 'ベタ塗り・フラット', []], ['retro', 'レトロ・昭和平成風', []], ['pop', 'ポップ・カラフル', []],
@@ -698,7 +697,7 @@ async function finishLoad(items, backup, readAI) {
   refresh();
   const back = [restored ? `${restored}枚分のタグ` : '', aiRestored ? `${aiRestored}枚分のAI解析` : ''].filter(Boolean).join('と');
   toast(back ? `${items.length}枚を読み込み、フォルダの控えから${back}を戻しました` : `${items.length}枚を読み込みました`, back ? 5000 : 2600);
-  if (museN) setTimeout(() => toast(`Museの画風・題材の候補を${museN}枚分読み込みました（点線のタグ。拡大表示でクリックすると確定）`, 5000), 2700);
+  if (museN) setTimeout(() => toast(`Museの画風・題材のタグを${museN}枚分読み込みました`, 5000), 2700);
   if (S.aiBackupBlocked) toast(`フォルダの「${AI_BACKUP_NAME}」が読めなかったため、上書きしないようAI解析の控えの保存を止めています`, 7000);
   if (S.settings.aiAuto) AI.start();
   updateAIStatus();
@@ -755,7 +754,7 @@ addEventListener('visibilitychange', () => { if (document.visibilityState === 'h
 /* ============ AI解析の控え（モデルを取り直しても、全画像の解析はやり直さないように） ============ */
 // 形式：先頭4バイト＝見出しJSONのバイト数（LE）、見出しJSON、0で2バイト境界にそろえ、float16の埋め込みを1枚ずつ並べる。
 const AI_BACKUP_NAME = '_refboard-ai.bin';
-/* Museのタグ候補（クラウドのClaudeが書く。ボードは読むだけ） {app:'refboard-muse', version:1, items:{相対パス:[タグID]}} */
+/* Museのタグ（使用者の決定 2026-12-27：候補にせずそのまま付ける。✕で外せる）（クラウドのClaudeが書く。ボードは読むだけ） {app:'refboard-muse', version:1, items:{相対パス:[タグID]}} */
 const MUSE_NAME = '_refboard-muse.json';
 async function readMuseFile(getFile) {
   try { const d = JSON.parse(await (await getFile()).text()); return d && d.app === 'refboard-muse' ? d : null; }
@@ -1292,10 +1291,9 @@ const Lightbox = {
     const chips = [...it.tags].sort((a, b) => GROUPS.indexOf(groupOf(a)) - GROUPS.indexOf(groupOf(b))).map(t => {
       const tg = TAGS.get(t), isDir = tg.group === 'dir';
       const isMuse = it.muse.has(t) && !it.manual.has(t), isAI = !isMuse && it.ai.has(t) && !it.manual.has(t);
-      const confirm1 = isMuse ? e => { if (e.target.classList.contains('x')) return; it.manual.add(t); computeTags(it); markDirty(it); this.renderSide(); refreshSoon(); } : null;
-      return el('span', { class: 'chip' + (isAI ? ' ai' : '') + (isMuse ? ' muse' : ''), onclick: confirm1,
-        title: isMuse ? 'Museの候補（クリックで確定、✕で外す）' : isAI ? 'AIが付けたタグ' : isDir ? 'フォルダ名から' : '手動で付けたタグ' },
-        (isDir ? '📁 ' : '') + (isMuse ? '？' : '') + tg.label,
+      return el('span', { class: 'chip' + (isAI ? ' ai' : ''),
+        title: isMuse ? 'Museが付けたタグ（✕で外す）' : isAI ? 'AIが付けたタグ' : isDir ? 'フォルダ名から' : '手動で付けたタグ' },
+        (isDir ? '📁 ' : '') + tg.label,
         isDir ? null : el('span', { class: 'x', title: '外す', onclick: () => { removeTag(it, t); this.renderSide(); refreshSoon(); } }, '✕'));
     });
     const rejected = [...it.rejected].filter(t => TAGS.has(t)).map(t => el('span', { class: 'chip zero', title: 'クリックで戻す', onclick: () => { it.rejected.delete(t); computeTags(it); markDirty(it); this.renderSide(); refreshSoon(); } }, TAGS.get(t).label));
@@ -1315,8 +1313,6 @@ const Lightbox = {
         el('button', { class: it.fav ? 'primary' : '', onclick: () => toggleFav([it]) }, it.fav ? '★ お気に入り' : '☆ お気に入り'),
         el('button', { onclick: () => this.similarBoard(), disabled: !it.emb }, '似た画像をボードで')),
       el('div', { class: 'chips' }, chips.length ? chips : el('span', { class: 'hint' }, 'タグはまだありません')),
-      [...it.muse].some(t => !it.manual.has(t) && !it.rejected.has(t))
-        ? el('div', { style: 'margin-top:6px' }, el('button', { onclick: () => { for (const t of it.muse) if (!it.rejected.has(t)) it.manual.add(t); computeTags(it); markDirty(it); this.renderSide(); refreshSoon(); } }, 'Museの候補をすべて確定')) : null,
       el('div', { style: 'margin-top:8px' }, inp),
       rejected.length ? el('div', { style: 'margin-top:8px' }, el('div', { class: 'hint' }, '外したAI・Museのタグ（クリックで戻す）'), el('div', { class: 'chips' }, rejected)) : null,
       el('h3', { style: 'font-size:12px;color:var(--sub);margin:16px 0 0' }, '似ている画像'),
